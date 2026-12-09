@@ -59,6 +59,9 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 	if cfg.HeaderRows < 0 {
 		cfg.HeaderRows = 0
 	}
+	if cfg.SkipTailRows < 0 {
+		cfg.SkipTailRows = 0
+	}
 	if len(cfg.Extensions) == 0 {
 		cfg.Extensions = []string{".xlsx", ".xlsm", ".xls", ".csv"}
 	}
@@ -88,7 +91,7 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 		}, nil
 	}
 
-	cbLog(cb, LogLevelInfo, fmt.Sprintf("找到 %d 个待合并表格文件，表头行数 = %d", totalFiles, cfg.HeaderRows))
+	cbLog(cb, LogLevelInfo, fmt.Sprintf("找到 %d 个待合并表格文件，表头行数 = %d，跳过表末尾行数 = %d", totalFiles, cfg.HeaderRows, cfg.SkipTailRows))
 
 	// 5. 初始化 Excel 输出文件
 	outF := excelize.NewFile()
@@ -198,6 +201,12 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 				cbLog(cb, LogLevelInfo, fmt.Sprintf("[%s/%s] 为空工作表，已跳过", fileName, sName))
 				continue
 			}
+			if cfg.SkipTailRows >= totalSheetRows {
+				cbLog(cb, LogLevelInfo, fmt.Sprintf("[%s/%s] 总共 %d 行，跳过表末尾 %d 行后无内容，已跳过", fileName, sName, totalSheetRows, cfg.SkipTailRows))
+				continue
+			}
+			rows = rows[:totalSheetRows-cfg.SkipTailRows]
+			totalSheetRows = len(rows)
 
 			totalSheetCols := len(rows[0])
 

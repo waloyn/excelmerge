@@ -26,15 +26,16 @@ type AppUI struct {
 	browseOutBtn *walk.PushButton
 
 	// 合并规则控件
-	headerSpin    *walk.NumberEdit
-	rbSingleSheet *walk.RadioButton
+	headerSpin     *walk.NumberEdit
+	tailSpin       *walk.NumberEdit
+	rbSingleSheet  *walk.RadioButton
 	rbPerFileSheet *walk.RadioButton
-	rbFirstSheet  *walk.RadioButton
-	rbAllSheets   *walk.RadioButton
-	rbMatchSheets *walk.RadioButton
-	sheetPatEdit  *walk.LineEdit
-	cbRecurse     *walk.CheckBox
-	cbAddSource   *walk.CheckBox
+	rbFirstSheet   *walk.RadioButton
+	rbAllSheets    *walk.RadioButton
+	rbMatchSheets  *walk.RadioButton
+	sheetPatEdit   *walk.LineEdit
+	cbRecurse      *walk.CheckBox
+	cbAddSource    *walk.CheckBox
 
 	// 执行与状态控件
 	startBtn   *walk.PushButton
@@ -61,7 +62,7 @@ func (ui *AppUI) Run() error {
 
 	err := MainWindow{
 		AssignTo: &ui.mainWindow,
-		Title:    "Excel 表格合并工具 v1.0.3 (Win7兼容版)",
+		Title:    "Excel 表格合并工具 v1.0.4 (Win7兼容版)",
 		Font:     font,
 		MinSize:  Size{Width: 640, Height: 600},
 		Size:     Size{Width: 700, Height: 680},
@@ -137,6 +138,22 @@ func (ui *AppUI) Run() error {
 								Font:     font,
 								Checked:  true,
 							},
+						},
+					},
+					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 12},
+						Children: []Widget{
+							Label{Text: "跳过表末尾行数:", Font: font},
+							NumberEdit{
+								AssignTo: &ui.tailSpin,
+								Font:     font,
+								Value:    0,
+								Decimals: 0,
+								MinValue: 0,
+								MaxValue: 1000,
+							},
+							Label{Text: "每个工作表分别跳过，不计表尾空白行 (0 = 不跳过)", Font: font},
+							HSpacer{},
 						},
 					},
 					Composite{
@@ -391,6 +408,7 @@ func (ui *AppUI) onStartMerge() {
 		InputDir:         inDir,
 		OutputPath:       outPath,
 		HeaderRows:       headerRows,
+		SkipTailRows:     int(ui.tailSpin.Value()),
 		OutputMode:       outputMode,
 		SheetFilter:      filterMode,
 		SheetPatterns:    sheetPatterns,
@@ -451,6 +469,7 @@ func (ui *AppUI) setMergingState(merging bool) {
 		ui.browseOutBtn.SetEnabled(!merging)
 		ui.inDirEdit.SetReadOnly(merging)
 		ui.outPathEdit.SetReadOnly(merging)
+		ui.tailSpin.SetEnabled(!merging)
 
 		if merging {
 			ui.pBar.SetValue(0)
