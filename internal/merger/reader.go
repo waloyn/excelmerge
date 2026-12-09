@@ -1,25 +1,57 @@
 package merger
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/csv"
+	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/extrame/xls"
 	"github.com/xuri/excelize/v2"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 )
 
+// CellType 单元格存储的数据类型
+type CellType uint8
+
+const (
+	CellTypeString CellType = iota // 文本
+	CellTypeNumber                 // 数值
+	CellTypeBool                   // 布尔
+	CellTypeEmpty                  // 空白
+)
+
+// Cell 单元格统一表示，保留原始数据类型与数字格式
+type Cell struct {
+	Value    string   // 显示用的字符串值（数值保留完整精度）
+	Number   float64  // 数值单元格的数值
+	Type     CellType // 数据类型
+	NumFmtID int      // 内置数字格式编号
+	NumFmt   string   // 自定义数字格式代码（优先于 NumFmtID）
+}
+
+// SheetData 工作表读取结果，附带每个单元格的类型与格式
+type SheetData struct {
+	Rows [][]Cell
+}
+
+// Text 返回单元格的文本值
+func (c *Cell) Text() string { return c.Value }
+
 // TableReader 表格读取器统一抽象
 type TableReader interface {
 	GetSheets() ([]string, error)
 	ReadSheet(sheetName string) ([][]string, error)
+	// ReadSheetData 读取带类型与数字格式的工作表数据
+	ReadSheetData(sheetName string) (*SheetData, error)
 	Close() error
 }
 
@@ -218,6 +250,72 @@ func (r *excelizeReader) ReadSheet(sheetName string) ([][]string, error) {
 	return cleanRows(rows), nil
 }
 
+func (r *excelizeReader) ReadSheetData(sheetName string) (*SheetData, error) {
+	strRows, err := r.f.GetRows(sheetName, excelize.Options{RawCellValue: true})
+	if err != nil {
+		return nil, err
+	}
+	strRows = cleanRows(strRows)
+
+	rows := make([][]Cell, len(strRows))
+	for rIdx, row := range strRows {
+		rows[rIdx] = make([]Cell, len(row))
+		for cIdx, val := range row {
+			rows[rIdx][cIdx] = Cell{Value: val, Type: CellTypeString}
+		}
+	}
+
+	numFmts, xfNumFmtIDs := r.numFmtTable()
+
+	for rIdx, row := range rows {
+		for cIdx := range row {
+			axis, err := excelize.CoordinatesToCellName(cIdx+1, rIdx+1)
+			if err != nil {
+				continue
+			}
+			// excelize 对无 t 属性的数值单元格返回 CellTypeUnset，
+			// 因此不能仅凭 GetCellType 判断类型，需要结合原始文本
+			dataType, err := r.f.GetCellType(sheetName, axis)
+			if err != nil {
+				continue
+			}
+			cell := &rows[rIdx][cIdx]
+			switch dataType {
+			case excelize.CellTypeBool:
+				cell.Type = CellTypeBool
+			case excelize.CellTypeInlineString, excelize.CellTypeSharedString,
+				excelize.CellTypeError, excelize.CellTypeFormula:
+				cell.Type = CellTypeString
+			case excelize.CellTypeNumber, excelize.CellTypeDate:
+				if v, err := strconv.ParseFloat(cell.Value, 64); err == nil {
+					cell.Type = CellTypeNumber
+					cell.Number = v
+				}
+			default:
+				// Unset：空白或纯数值，尝试按数值解析
+				if cell.Value == "" {
+					cell.Type = CellTypeEmpty
+				} else if v, err := strconv.ParseFloat(cell.Value, 64); err == nil {
+					cell.Type = CellTypeNumber
+					cell.Number = v
+				}
+			}
+
+			styleID, err := r.f.GetCellStyle(sheetName, axis)
+			if err != nil || styleID <= 0 || styleID >= len(xfNumFmtIDs) {
+				continue
+			}
+			numFmtID := xfNumFmtIDs[styleID]
+			cell.NumFmtID = numFmtID
+			if code, ok := numFmts[numFmtID]; ok {
+				cell.NumFmt = code
+			}
+		}
+	}
+
+	return &SheetData{Rows: rows}, nil
+}
+
 func (r *excelizeReader) Close() error {
 	if r.f != nil {
 		return r.f.Close()
@@ -225,71 +323,179 @@ func (r *excelizeReader) Close() error {
 	return nil
 }
 
+// numFmtTable 读取源文件的 styles.xml，返回自定义格式表与 cellXfs 样式编号对应的 numFmtId。
+// 不直接使用 excelize.GetStyle：其查找自定义格式时按前缀匹配格式代码，
+// 会令 "0.0000" 被 "0.00" 覆盖。
+func (r *excelizeReader) numFmtTable() (map[int]string, []int) {
+	custom := make(map[int]string)
+	var xfIDs []int
+
+	zr, err := zip.OpenReader(r.path)
+	if err != nil {
+		return custom, xfIDs
+	}
+	defer zr.Close()
+
+	files := make(map[string]*zip.File, len(zr.File))
+	for _, zf := range zr.File {
+		files[zf.Name] = zf
+	}
+	stylesName := "xl/styles.xml"
+	if rels, ok := files["xl/_rels/workbook.xml.rels"]; ok {
+		if name := stylesPartFromRels(rels); name != "" {
+			if _, ok := files[name]; ok {
+				stylesName = name
+			}
+		}
+	}
+	zf, ok := files[stylesName]
+	if !ok {
+		return custom, xfIDs
+	}
+	part, err := zf.Open()
+	if err != nil {
+		return custom, xfIDs
+	}
+	defer part.Close()
+
+	type tNumFmt struct {
+		ID   int    `xml:"numFmtId,attr"`
+		Code string `xml:"formatCode,attr"`
+	}
+	type tXf struct {
+		NumFmtID int `xml:"numFmtId,attr"`
+	}
+	var styles struct {
+		NumFmts struct {
+			NumFmt []tNumFmt `xml:"numFmt"`
+		} `xml:"numFmts"`
+		CellXfs struct {
+			Xf []tXf `xml:"xf"`
+		} `xml:"cellXfs"`
+	}
+	if err := xml.NewDecoder(part).Decode(&styles); err != nil {
+		return custom, xfIDs
+	}
+
+	for _, nf := range styles.NumFmts.NumFmt {
+		custom[nf.ID] = nf.Code
+	}
+	xfIDs = make([]int, len(styles.CellXfs.Xf))
+	for i, xf := range styles.CellXfs.Xf {
+		xfIDs[i] = xf.NumFmtID
+	}
+	return custom, xfIDs
+}
+
+// stylesPartFromRels 从 workbook.xml.rels 中定位样式部件
+func stylesPartFromRels(zf *zip.File) string {
+	rc, err := zf.Open()
+	if err != nil {
+		return ""
+	}
+	defer rc.Close()
+
+	var rels struct {
+		Rel []struct {
+			Type   string `xml:"Type,attr"`
+			Target string `xml:"Target,attr"`
+		} `xml:"Relationship"`
+	}
+	if err := xml.NewDecoder(rc).Decode(&rels); err != nil {
+		return ""
+	}
+	for _, rel := range rels.Rel {
+		if !strings.HasSuffix(rel.Type, "/styles") {
+			continue
+		}
+		target := strings.TrimPrefix(rel.Target, "/")
+		if !strings.HasPrefix(target, "xl/") {
+			target = "xl/" + target
+		}
+		return target
+	}
+	return ""
+}
+
 // ==========================================
 // 2. XlsReader (.xls 97-2003 BIFF8)
 // ==========================================
 
 type xlsReader struct {
-	f    *xls.WorkBook
+	wb   *xlsWorkbook
 	path string
 }
 
 func newXlsReader(filePath string) (*xlsReader, error) {
-	// 使用 utf-8 尝试解析
-	xlFile, err := xls.Open(filePath, "utf-8")
+	wb, err := openXLS(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("打开 XLS 文件失败 [%s]: %w", filepath.Base(filePath), err)
+		return nil, err
 	}
-	return &xlsReader{f: xlFile, path: filePath}, nil
+	return &xlsReader{wb: wb, path: filePath}, nil
 }
 
 func (r *xlsReader) GetSheets() ([]string, error) {
-	var names []string
-	count := r.f.NumSheets()
-	for i := 0; i < count; i++ {
-		s := r.f.GetSheet(i)
-		if s != nil {
-			names = append(names, s.Name)
-		}
+	names := make([]string, 0, len(r.wb.sheets))
+	for _, s := range r.wb.sheets {
+		names = append(names, s.name)
 	}
 	return names, nil
 }
 
 func (r *xlsReader) ReadSheet(sheetName string) ([][]string, error) {
-	count := r.f.NumSheets()
-	var targetSheet *xls.WorkSheet
-	for i := 0; i < count; i++ {
-		s := r.f.GetSheet(i)
-		if s != nil && s.Name == sheetName {
-			targetSheet = s
-			break
-		}
+	data, err := r.ReadSheetData(sheetName)
+	if err != nil {
+		return nil, err
 	}
-	if targetSheet == nil {
+	rows := make([][]string, len(data.Rows))
+	for rIdx, row := range data.Rows {
+		cells := make([]string, len(row))
+		for cIdx := range row {
+			cells[cIdx] = row[cIdx].Value
+		}
+		rows[rIdx] = cells
+	}
+	return rows, nil
+}
+
+func (r *xlsReader) ReadSheetData(sheetName string) (*SheetData, error) {
+	sheet, ok := r.wb.sheetByID[sheetName]
+	if !ok {
 		return nil, fmt.Errorf("未找到工作表: %s", sheetName)
 	}
 
-	maxRow := int(targetSheet.MaxRow)
-	var rows [][]string
-	for rIdx := 0; rIdx <= maxRow; rIdx++ {
-		row := targetSheet.Row(rIdx)
-		if row == nil {
-			rows = append(rows, []string{})
-			continue
+	maxRow, maxCol := -1, -1
+	for rowIdx, cells := range sheet.rows {
+		if int(rowIdx) > maxRow {
+			maxRow = int(rowIdx)
 		}
-		var cols []string
-		lastCol := row.LastCol()
-		for cIdx := 0; cIdx < lastCol; cIdx++ {
-			cols = append(cols, row.Col(cIdx))
+		for colIdx := range cells {
+			if int(colIdx) > maxCol {
+				maxCol = int(colIdx)
+			}
 		}
-		rows = append(rows, cols)
+	}
+	if maxRow < 0 {
+		return &SheetData{}, nil
 	}
 
-	return cleanRows(rows), nil
+	rows := make([][]Cell, maxRow+1)
+	for rowIdx, src := range sheet.rows {
+		cells := make([]Cell, maxCol+1)
+		for colIdx, cell := range src {
+			if cell.Type == CellTypeString && cell.Value == "" {
+				cell.Type = CellTypeEmpty
+			}
+			cells[colIdx] = cell
+		}
+		rows[rowIdx] = cells
+	}
+
+	return &SheetData{Rows: cleanCells(rows)}, nil
 }
 
 func (r *xlsReader) Close() error {
-	// extrame/xls 不需要显式释放文件句柄
+	// 数据已在打开时全部读入内存，无需释放句柄
 	return nil
 }
 
@@ -349,6 +555,18 @@ func (r *csvReader) ReadSheet(sheetName string) ([][]string, error) {
 	return r.rows, nil
 }
 
+func (r *csvReader) ReadSheetData(sheetName string) (*SheetData, error) {
+	rows := make([][]Cell, len(r.rows))
+	for rIdx, row := range r.rows {
+		cells := make([]Cell, len(row))
+		for cIdx, val := range row {
+			cells[cIdx] = inferCell(val)
+		}
+		rows[rIdx] = cells
+	}
+	return &SheetData{Rows: rows}, nil
+}
+
 func (r *csvReader) Close() error {
 	return nil
 }
@@ -398,4 +616,65 @@ func cleanRows(rows [][]string) [][]string {
 	}
 
 	return result
+}
+
+// cleanCells 与 cleanRows 逻辑一致，作用于带类型信息的单元格
+func cleanCells(rows [][]Cell) [][]Cell {
+	lastNonEmptyRow := -1
+	for r := len(rows) - 1; r >= 0; r-- {
+		hasContent := false
+		for _, cell := range rows[r] {
+			if strings.TrimSpace(cell.Value) != "" {
+				hasContent = true
+				break
+			}
+		}
+		if hasContent {
+			lastNonEmptyRow = r
+			break
+		}
+	}
+
+	if lastNonEmptyRow == -1 {
+		return nil
+	}
+
+	trimmed := rows[:lastNonEmptyRow+1]
+
+	maxCols := 0
+	for _, row := range trimmed {
+		if len(row) > maxCols {
+			maxCols = len(row)
+		}
+	}
+
+	result := make([][]Cell, len(trimmed))
+	for r, row := range trimmed {
+		if len(row) == maxCols {
+			result[r] = row
+			continue
+		}
+		newRow := make([]Cell, maxCols)
+		copy(newRow, row)
+		for c := len(row); c < maxCols; c++ {
+			newRow[c].Type = CellTypeEmpty
+		}
+		result[r] = newRow
+	}
+
+	return result
+}
+
+// inferCell 对无类型信息的文本进行数值嗅探（CSV 等纯文本来源）
+func inferCell(raw string) Cell {
+	cell := Cell{Value: raw, Type: CellTypeString}
+	if raw == "" {
+		cell.Type = CellTypeEmpty
+		return cell
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsInf(v, 0) && !math.IsNaN(v) {
+		cell.Type = CellTypeNumber
+		cell.Number = v
+	}
+	return cell
 }

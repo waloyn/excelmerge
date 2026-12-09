@@ -1,9 +1,12 @@
 package merger
 
 import (
+	"archive/zip"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -459,3 +462,223 @@ func TestMerger_PerFileSheet(t *testing.T) {
 	}
 }
 
+// writeProbeXLS 调用 testdata 中的脚本生成 BIFF8 测试文件
+func writeProbeXLS(t *testing.T, path string) {
+	t.Helper()
+	cmd := exec.Command("python", "probe_writer.py", path)
+	cmd.Dir = filepath.Join("..", "..", "testdata")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("无法生成 XLS 测试文件（需要 python 与 xlwt）: %v\n%s", err, out)
+	}
+}
+
+func TestMerger_XLS_KeepsNumFmt(t *testing.T) {
+	dir := t.TempDir()
+	writeProbeXLS(t, filepath.Join(dir, "probe.xls"))
+
+	outPath := filepath.Join(dir, "out.xlsx")
+	res, err := NewDefaultMerger().Run(context.Background(), MergeConfig{
+		InputDir:   dir,
+		OutputPath: outPath,
+		HeaderRows: 1,
+		Extensions: []string{".xls"},
+	}, &dummyCallback{})
+	if err != nil {
+		t.Fatalf("合并失败: %v", err)
+	}
+	if res.TotalRows != 2 {
+		t.Fatalf("预期写入 2 行（表头 + 1 行数据），实际: %d", res.TotalRows)
+	}
+
+	f, err := excelize.OpenFile(outPath)
+	if err != nil {
+		t.Fatalf("打开输出文件失败: %v", err)
+	}
+	defer f.Close()
+
+	const sheet = "合并结果"
+	cases := []struct {
+		axis    string
+		value   string // 原始值，不得被格式化成日期
+		format  string // 期望的自定义格式，空串表示无自定义格式
+		builtIn int    // 期望的内置格式编号（0 表示未设置）
+	}{
+		{"A2", "3.5", "", 0},             // 带样式的普通数值
+		{"B2", "0.48", "0.0000", 0},      // 自定义格式
+		{"C2", "0.1234", "", 10},         // 内置百分比格式
+		{"D2", "45000", "yyyy-mm-dd", 0}, // 自定义日期格式
+		{"E2", "5", "", 0},
+		{"F2", "物料A", "", 0},
+	}
+	for _, tc := range cases {
+		raw, err := f.GetCellValue(sheet, tc.axis, excelize.Options{RawCellValue: true})
+		if err != nil {
+			t.Fatalf("读取 %s 失败: %v", tc.axis, err)
+		}
+		if raw != tc.value {
+			t.Errorf("%s 原始值预期 %q，实际 %q", tc.axis, tc.value, raw)
+		}
+		if tc.format == "" && tc.builtIn == 0 {
+			continue
+		}
+		styleID, err := f.GetCellStyle(sheet, tc.axis)
+		if err != nil {
+			t.Fatalf("读取 %s 样式失败: %v", tc.axis, err)
+		}
+		st, err := f.GetStyle(styleID)
+		if err != nil {
+			t.Fatalf("解析 %s 样式失败: %v", tc.axis, err)
+		}
+		if tc.format != "" {
+			if st.CustomNumFmt == nil || *st.CustomNumFmt != tc.format {
+				// excelize.GetStyle 按前缀匹配格式代码（"0.0000" 被 "0.00" 覆盖），
+				// 此时回退到 styles.xml 精确校验
+				styleID, _ := f.GetCellStyle(sheet, tc.axis)
+				if got := customNumFmtByStyle(outPath, styleID); got != tc.format {
+					t.Errorf("%s 自定义格式预期 %q，实际: %v", tc.axis, tc.format, got)
+				}
+			}
+			continue
+		}
+		if st.NumFmt != tc.builtIn {
+			t.Errorf("%s 内置格式预期 %d，实际: %d", tc.axis, tc.builtIn, st.NumFmt)
+		}
+	}
+}
+
+func TestMerger_XLSX_MultiFormatColumn(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.xlsx")
+	f := excelize.NewFile()
+	_ = f.SetSheetRow("Sheet1", "A1", &[]interface{}{"名称", "金额"})
+	_ = f.SetSheetRow("Sheet1", "A2", &[]interface{}{"甲", 0.5})
+	_ = f.SetSheetRow("Sheet1", "A3", &[]interface{}{"乙", 12})
+	fmtA, fmtB := "0.0000", "0.00"
+	styleA, _ := f.NewStyle(&excelize.Style{CustomNumFmt: &fmtA})
+	styleB, _ := f.NewStyle(&excelize.Style{CustomNumFmt: &fmtB})
+	_ = f.SetCellStyle("Sheet1", "B2", "B2", styleA)
+	_ = f.SetCellStyle("Sheet1", "B3", "B3", styleB)
+	if err := f.SaveAs(srcPath); err != nil {
+		t.Fatalf("保存源文件失败: %v", err)
+	}
+	_ = f.Close()
+	outPath := filepath.Join(dir, "out.xlsx")
+	if _, err := NewDefaultMerger().Run(context.Background(), MergeConfig{
+		InputDir: dir, OutputPath: outPath, HeaderRows: 1,
+	}, &dummyCallback{}); err != nil {
+		t.Fatalf("合并失败: %v", err)
+	}
+
+	out, err := excelize.OpenFile(outPath)
+	if err != nil {
+		t.Fatalf("打开输出失败: %v", err)
+	}
+	defer out.Close()
+
+	// excelize.GetStyle 查找自定义格式时按前缀匹配格式代码（"0.0000" 会被 "0.00" 覆盖），
+	// 这里直接校验 styles.xml 中自定义格式与单元格样式编号的对应关系
+	zr, err := zip.OpenReader(outPath)
+	if err != nil {
+		t.Fatalf("读取输出文件失败: %v", err)
+	}
+	defer zr.Close()
+	codes := map[int]string{}
+	var xfIDs []int
+	for _, zf := range zr.File {
+		if zf.Name != "xl/styles.xml" {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("读取样式失败: %v", err)
+		}
+		var styles struct {
+			NumFmts struct {
+				NumFmt []struct {
+					ID   int    `xml:"numFmtId,attr"`
+					Code string `xml:"formatCode,attr"`
+				} `xml:"numFmt"`
+			} `xml:"numFmts"`
+			CellXfs struct {
+				Xf []struct {
+					NumFmtID int `xml:"numFmtId,attr"`
+				} `xml:"xf"`
+			} `xml:"cellXfs"`
+		}
+		err = xml.NewDecoder(rc).Decode(&styles)
+		rc.Close()
+		if err != nil {
+			t.Fatalf("解析样式失败: %v", err)
+		}
+		for _, nf := range styles.NumFmts.NumFmt {
+			codes[nf.ID] = nf.Code
+		}
+		for _, xf := range styles.CellXfs.Xf {
+			xfIDs = append(xfIDs, xf.NumFmtID)
+		}
+	}
+
+	for axis, want := range map[string]string{"B2": "0.0000", "B3": "0.00"} {
+		styleID, _ := out.GetCellStyle("合并结果", axis)
+		if styleID >= len(xfIDs) {
+			t.Fatalf("%s 样式编号越界: %d", axis, styleID)
+		}
+		if got := codes[xfIDs[styleID]]; got != want {
+			t.Errorf("%s 格式预期 %q，实际 %q", axis, want, got)
+		}
+	}
+	for axis, want := range map[string]string{"B2": "0.5", "B3": "12"} {
+		raw, _ := out.GetCellValue("合并结果", axis, excelize.Options{RawCellValue: true})
+		if raw != want {
+			t.Errorf("%s 原始值预期 %q，实际 %q", axis, want, raw)
+		}
+	}
+}
+
+// customNumFmtByStyle 直接读取 styles.xml，返回指定样式编号对应的自定义格式代码
+func customNumFmtByStyle(xlsxPath string, styleID int) string {
+	zr, err := zip.OpenReader(xlsxPath)
+	if err != nil {
+		return ""
+	}
+	defer zr.Close()
+	numFmtIDs := map[int]string{}
+	var xfIDs []int
+	for _, zf := range zr.File {
+		if zf.Name != "xl/styles.xml" {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return ""
+		}
+		var styles struct {
+			NumFmts struct {
+				NumFmt []struct {
+					ID   int    `xml:"numFmtId,attr"`
+					Code string `xml:"formatCode,attr"`
+				} `xml:"numFmt"`
+			} `xml:"numFmts"`
+			CellXfs struct {
+				Xf []struct {
+					NumFmtID int `xml:"numFmtId,attr"`
+				} `xml:"xf"`
+			} `xml:"cellXfs"`
+		}
+		err = xml.NewDecoder(rc).Decode(&styles)
+		rc.Close()
+		if err != nil {
+			return ""
+		}
+		for _, nf := range styles.NumFmts.NumFmt {
+			numFmtIDs[nf.ID] = nf.Code
+		}
+		for _, xf := range styles.CellXfs.Xf {
+			xfIDs = append(xfIDs, xf.NumFmtID)
+		}
+	}
+	if styleID < 0 || styleID >= len(xfIDs) {
+		return ""
+	}
+	return numFmtIDs[xfIDs[styleID]]
+}

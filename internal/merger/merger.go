@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,6 +114,7 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 	singleNextRow := 1
 	singleHeaderWritten := false
 	singleBaseCols := 0
+	var singlePlan formatPlan
 
 	mergedSheets := 0
 	totalRowsWritten := 0
@@ -173,6 +175,7 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 		perFileNextRow := 1
 		perFileHeaderWritten := false
 		perFileBaseCols := 0
+		var perFilePlan formatPlan
 
 		// 处理每个选中的工作表
 		for _, sName := range targetSheets {
@@ -183,11 +186,12 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 			default:
 			}
 
-			rows, err := reader.ReadSheet(sName)
+			data, err := reader.ReadSheetData(sName)
 			if err != nil {
 				cbLog(cb, LogLevelWarn, fmt.Sprintf("读取工作表失败 [%s/%s]: %v", fileName, sName, err))
 				continue
 			}
+			rows := data.Rows
 
 			totalSheetRows := len(rows)
 			if totalSheetRows == 0 {
@@ -279,14 +283,21 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 					}
 				}
 
-				for cIdx, val := range srcRow {
-					rowVals[srcOffset+cIdx] = val
+				for cIdx := range srcRow {
+					rowVals[srcOffset+cIdx] = cellWriteValue(&srcRow[cIdx])
 				}
 
 				cellCoord, err := excelize.CoordinatesToCellName(1, curDestRow)
 				if err == nil {
 					_ = outF.SetSheetRow(destSheet, cellCoord, &rowVals)
 				}
+			}
+
+			// 记录带数字格式的单元格，待整表写入后统一绑定样式
+			if cfg.OutputMode == OutputModePerFileSheet {
+				perFilePlan.add(destSheet, currentNextRow, rowsToWrite, skipRows, srcOffset, rows)
+			} else {
+				singlePlan.add(destSheet, currentNextRow, rowsToWrite, skipRows, srcOffset, rows)
 			}
 
 			if cfg.OutputMode == OutputModePerFileSheet {
@@ -303,6 +314,7 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 		}
 
 		if cfg.OutputMode == OutputModePerFileSheet && perFileDestSheet != "" {
+			perFilePlan.apply(outF)
 			adjustColumnWidths(outF, perFileDestSheet, perFileBaseCols+srcOffset)
 		}
 
@@ -322,6 +334,7 @@ func (m *DefaultMerger) Run(ctx context.Context, cfg MergeConfig, cb ProgressCal
 
 	// 7. 单表模式下调整列宽
 	if cfg.OutputMode == OutputModeSingleSheet {
+		singlePlan.apply(outF)
 		adjustColumnWidths(outF, resultSheetName, singleBaseCols+srcOffset)
 	} else if len(createdSheets) > 0 {
 		outF.SetActiveSheet(0)
@@ -528,4 +541,176 @@ func SanitizeSheetName(rawName string, usedLowerNames map[string]bool) string {
 		}
 		counter++
 	}
+}
+
+// cellWriteValue 将单元格转换为 excelize 可写入的原生值，
+// 数值保留数值类型（而非文本），以便输出表格可继续参与计算
+func cellWriteValue(cell *Cell) interface{} {
+	switch cell.Type {
+	case CellTypeNumber:
+		return cell.Number
+	case CellTypeBool:
+		return strings.EqualFold(cell.Value, "TRUE") || cell.Value == "1"
+	case CellTypeEmpty:
+		return nil
+	default:
+		return cell.Value
+	}
+}
+
+// formatPlan 记录待绑定数字格式的区域，整表写入后统一应用
+type formatPlan struct {
+	areas []formatArea
+}
+
+type formatArea struct {
+	sheet     string
+	firstRow  int // 输出表起始行（含）
+	rows      int // 行数
+	skipRows  int // 源表跳过的表头行数
+	srcOffset int // 来源列偏移
+	rowsData  [][]Cell
+}
+
+// add 登记一段写入区域
+func (p *formatPlan) add(sheet string, firstRow, rows, skipRows, srcOffset int, data [][]Cell) {
+	p.areas = append(p.areas, formatArea{
+		sheet:     sheet,
+		firstRow:  firstRow,
+		rows:      rows,
+		skipRows:  skipRows,
+		srcOffset: srcOffset,
+		rowsData:  data,
+	})
+}
+
+// numberFormatKey 生成格式标识，相同标识可复用同一个样式
+func numberFormatKey(cell *Cell) string {
+	if cell.NumFmt == "" {
+		return strconv.Itoa(cell.NumFmtID)
+	}
+	return "c:" + cell.NumFmt
+}
+
+// apply 将各单元格的数字格式绑定到输出表格
+func (p *formatPlan) apply(f *excelize.File) {
+	if len(p.areas) == 0 {
+		return
+	}
+
+	// 1. 统计每个输出列上出现过的格式种类，单格式列走列级样式（写入量小）
+	type colKey struct {
+		sheet string
+		col   int
+	}
+	keysByCol := make(map[colKey]map[string]bool)
+	for _, area := range p.areas {
+		for r := 0; r < area.rows; r++ {
+			srcRow := area.rowsData[area.skipRows+r]
+			for cIdx := range srcRow {
+				cell := &srcRow[cIdx]
+				if cell.Type != CellTypeNumber || (cell.NumFmt == "" && cell.NumFmtID == 0) {
+					continue
+				}
+				ck := colKey{area.sheet, area.srcOffset + cIdx + 1}
+				if keysByCol[ck] == nil {
+					keysByCol[ck] = make(map[string]bool)
+				}
+				keysByCol[ck][numberFormatKey(cell)] = true
+			}
+		}
+	}
+
+	styleCache := make(map[string]int)
+
+	// 2. 单格式列：整列区域一次性绑定
+	for ck, keys := range keysByCol {
+		if len(keys) != 1 {
+			continue
+		}
+		for _, area := range p.areas {
+			if area.sheet != ck.sheet || area.rows == 0 {
+				continue
+			}
+			srcCol := ck.col - 1 - area.srcOffset
+			for r := 0; r < area.rows; r++ {
+				srcRow := area.rowsData[area.skipRows+r]
+				if srcCol < 0 || srcCol >= len(srcRow) {
+					continue
+				}
+				cell := &srcRow[srcCol]
+				if cell.Type != CellTypeNumber || (cell.NumFmt == "" && cell.NumFmtID == 0) {
+					continue
+				}
+				styleID, ok := styleCache[numberFormatKey(cell)]
+				if !ok {
+					styleID = newNumberStyle(f, cell)
+					styleCache[numberFormatKey(cell)] = styleID
+				}
+				startCell, err := excelize.CoordinatesToCellName(ck.col, area.firstRow+r)
+				if err != nil {
+					continue
+				}
+				endCell, err := excelize.CoordinatesToCellName(ck.col, area.firstRow+area.rows-1)
+				if err != nil {
+					continue
+				}
+				_ = f.SetCellStyle(ck.sheet, startCell, endCell, styleID)
+				break
+			}
+		}
+	}
+
+	// 3. 多格式列：逐单元格绑定
+	for ck, keys := range keysByCol {
+		if len(keys) == 1 {
+			continue
+		}
+		for _, area := range p.areas {
+			if area.sheet != ck.sheet {
+				continue
+			}
+			srcCol := ck.col - 1 - area.srcOffset
+			for r := 0; r < area.rows; r++ {
+				srcRow := area.rowsData[area.skipRows+r]
+				if srcCol < 0 || srcCol >= len(srcRow) {
+					continue
+				}
+				cell := &srcRow[srcCol]
+				if cell.Type != CellTypeNumber || (cell.NumFmt == "" && cell.NumFmtID == 0) {
+					continue
+				}
+				key := numberFormatKey(cell)
+				styleID, ok := styleCache[key]
+				if !ok {
+					styleID = newNumberStyle(f, cell)
+					styleCache[key] = styleID
+				}
+				axis, err := excelize.CoordinatesToCellName(ck.col, area.firstRow+r)
+				if err != nil {
+					continue
+				}
+				_ = f.SetCellStyle(ck.sheet, axis, axis, styleID)
+			}
+		}
+	}
+}
+
+// newNumberStyle 依据单元格的数字格式创建样式：
+// 有自定义格式代码时直接使用，否则仅当编号属于 Excel 内置格式时才沿用编号
+func newNumberStyle(f *excelize.File, cell *Cell) int {
+	style := &excelize.Style{}
+	if cell.NumFmt != "" {
+		style.CustomNumFmt = &cell.NumFmt
+	} else if _, ok := builtinNumFmtCode(cell.NumFmtID); ok {
+		style.NumFmt = cell.NumFmtID
+	} else {
+		// 源文件中的自定义编号无法跨文件引用，退回到常规显示
+		return 0
+	}
+	id, err := f.NewStyle(style)
+	if err != nil {
+		return 0
+	}
+	return id
 }
