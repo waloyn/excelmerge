@@ -131,12 +131,13 @@ func parseSST(data []byte, rest [][]byte) []string {
 	frag := 0
 	for len(strs) < count && pos <= len(data) {
 		if pos == len(data) {
-			// 切换到续接片段；段首字节为新字符串的宽度标志
-			frag++
+			// 字符串恰好在本段末尾结束，切换到下一个 CONTINUE 片段，
+			// 段首为新字符串头（cch + grbit）
 			if frag >= len(rest) {
 				break
 			}
 			data = rest[frag]
+			frag++
 			pos = 0
 			continue
 		}
@@ -197,11 +198,11 @@ func parseSST(data []byte, rest [][]byte) []string {
 				remaining -= avail
 				pos = len(data)
 			}
-			frag++
 			if frag >= len(rest) {
 				break
 			}
 			data = rest[frag]
+			frag++
 			pos = 0
 			if pos >= len(data) {
 				break
@@ -271,8 +272,8 @@ func parseWorkbook(buf []byte) (*xlsWorkbook, error) {
 		case biffBOUNDSHEET:
 			if len(rec.data) >= 8 {
 				offset := int(binary.LittleEndian.Uint32(rec.data))
-				// BOUNDSHEET: lbPlyPos(4) + grbit(2) + ShortXLUnicodeString（1 字节长度）
-				name, _ := decodeShortString(rec.data[8:], 1)
+				// BOUNDSHEET: lbPlyPos(4) + grbit(2) + ShortXLUnicodeString（cch 1 字节 + grbit 1 字节 + 字符）
+				name, _ := decodeShortString(rec.data[6:], 1)
 				refs = append(refs, sheetRef{name: name, offset: offset})
 			}
 		case biffCODEPAGE:
